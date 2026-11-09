@@ -85,6 +85,8 @@ pub enum DaemonSocketAction {
     ReadFnModules,
     /// Opens an FN node's directory by node id.
     GetFnModuleDir,
+    /// App Isolation Tools API 1: exact UID/name lookup, no module load.
+    GetIsolationPolicy,
 }
 
 bitflags! {
@@ -101,6 +103,7 @@ bitflags! {
         /// Mount mode "global": mount modules into every app, never unmount for
         /// the denylist. Only su/root visibility is hidden.
         const MOUNT_MODE_GLOBAL = 1 << 3;
+        const PROCESS_STRICT_ISOLATION = 1 << 4;
         /// The process is the root manager application itself.
         const PROCESS_IS_MANAGER = 1 << 27;
         /// The active root solution is APatch.

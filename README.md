@@ -1,3 +1,29 @@
+## App Isolation Tools integration (experimental)
+
+This fork adds App Isolation API 1 for the separate App Isolation Tools manager.
+For an explicitly selected package and Android user, the zygote specialization
+path skips **all classic and FN module loading**, including isolated processes,
+and selects a private mount namespace with root-related system OverlayFS removed.
+It does not patch the target APK, hook target Java/JNI/native methods, replace
+integrity verdicts, or filter the target's maps/syscall results.
+
+The existing zygote injector still needs to restore its inherited hooks and unload.
+Source/unit tests do not prove every runtime artifact is absent or that an
+integrity check passes. Physical-device bypass remains unverified.
+
+The manager stages only the ARM64 loader/daemon binaries, preserving original
+files and SELinux labels. It never invokes this project's module installer,
+hot-plug scripts, reboot action, or live system_server injection. Activating the
+new zygote engine requires a separately approved system restart/reload.
+
+Build with JDK 21, SDK 37, NDK 27.2.12479018, the pinned Rust toolchain and
+`cargo-ndk 4.1.2`. Run `git submodule update --init --recursive`, then
+`./gradlew :loader:assembleRelease :zygiskd:buildAndStripRelease`.
+Run Rust tests cross-compiled for Android on an emulator; `procfs` prevents host
+macOS test execution. Upstream behavior is retained for nonselected apps.
+
+---
+
 <div align="center">
 
 <img src="assets/tux.png" alt="OnyxZygisk" width="128">

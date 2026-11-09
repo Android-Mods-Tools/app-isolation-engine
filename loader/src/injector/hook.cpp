@@ -140,7 +140,10 @@ DCL_HOOK_FUNC(static int, unshare, int flags) {
             // Zygote was never unmounted in this mode: only denylisted apps
             // need switching, into the cached clean namespace.
             if (should_unmount) {
-                ZygiskContext::update_mount_namespace(zygiskd::MountNamespace::Clean);
+                ZygiskContext::update_mount_namespace(
+                    g_ctx->info_flags & PROCESS_STRICT_ISOLATION
+                        ? zygiskd::MountNamespace::StrictClean
+                        : zygiskd::MountNamespace::Clean);
             }
         } else {
             // Revert-only: zygote had its module mounts stripped.

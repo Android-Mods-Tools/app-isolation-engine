@@ -26,6 +26,8 @@ pub enum MountNamespace {
     Clean,
     /// The root namespace of the system, as seen by Zygote.
     Root,
+    /// Private view for explicitly selected apps; includes system OverlayFS.
+    StrictClean,
 }
 
 impl TryFrom<u8> for MountNamespace {
@@ -34,6 +36,7 @@ impl TryFrom<u8> for MountNamespace {
         match value {
             0 => Ok(MountNamespace::Clean),
             1 => Ok(MountNamespace::Root),
+            2 => Ok(MountNamespace::StrictClean),
             _ => anyhow::bail!("Invalid MountNamespace value: {}", value),
         }
     }
@@ -59,6 +62,7 @@ pub fn switch_mount_namespace(pid: i32) -> Result<()> {
 pub struct MountNamespaceManager {
     clean_mnt_ns_fd: OnceLock<OwnedFd>,
     root_mnt_ns_fd: OnceLock<OwnedFd>,
+    strict_mnt_ns_fd: OnceLock<OwnedFd>,
 }
 
 impl MountNamespaceManager {
@@ -67,6 +71,7 @@ impl MountNamespaceManager {
         Self {
             clean_mnt_ns_fd: OnceLock::new(),
             root_mnt_ns_fd: OnceLock::new(),
+            strict_mnt_ns_fd: OnceLock::new(),
         }
     }
 
@@ -74,6 +79,7 @@ impl MountNamespaceManager {
         match namespace_type {
             MountNamespace::Clean => &self.clean_mnt_ns_fd,
             MountNamespace::Root => &self.root_mnt_ns_fd,
+            MountNamespace::StrictClean => &self.strict_mnt_ns_fd,
         }
     }
 
@@ -104,13 +110,22 @@ impl MountNamespaceManager {
                 drop(pipe_reader); // Close the side of the pipe we don't use.
                 switch_mount_namespace(pid).unwrap();
 
-                if namespace_type == MountNamespace::Clean {
+                if namespace_type != MountNamespace::Root {
                     // Create a new, private mount namespace for ourselves.
                     unsafe {
                         rustix_thread::unshare_unsafe(rustix_thread::UnshareFlags::NEWNS).unwrap();
                     }
                     // Unmount all root and module mounts.
-                    Self::clean_mount_namespace().unwrap();
+                    if namespace_type == MountNamespace::StrictClean {
+                        // Detaches in this helper must never propagate to other apps.
+                        let root = c"/";
+                        if unsafe { libc::mount(std::ptr::null(), root.as_ptr(), std::ptr::null(), libc::MS_REC | libc::MS_PRIVATE, std::ptr::null()) } != 0 {
+                            unsafe { libc::_exit(1) };
+                        }
+                    }
+                    if Self::clean_mount_namespace(namespace_type == MountNamespace::StrictClean).is_err() {
+                        unsafe { libc::_exit(1) };
+                    }
                 }
 
                 // Signal to the parent that setup is complete.
@@ -128,7 +143,10 @@ impl MountNamespaceManager {
 
                 // Wait for the signal from the child.
                 let mut buf: [u8; 1] = [0];
-                rustix::io::read(pipe_reader, &mut buf)?;
+                if rustix::io::read(pipe_reader, &mut buf)? != 1 {
+                    unsafe { libc::waitpid(child_pid, std::ptr::null_mut(), 0); }
+                    bail!("Namespace helper failed before publishing a namespace");
+                }
                 trace!("Child {} finished setting up mount namespace.", child_pid);
 
                 let ns_path = format!("/proc/{}/ns/mnt", child_pid);
@@ -153,7 +171,7 @@ impl MountNamespaceManager {
     }
 
     /// Unmounts filesystems related to root solutions from the current mount namespace.
-    fn clean_mount_namespace() -> Result<()> {
+    fn clean_mount_namespace(strict: bool) -> Result<()> {
         let mount_infos = Process::myself()?.mountinfo()?;
         let mut unmount_targets: Vec<MountInfo> = Vec::new();
 
@@ -179,7 +197,8 @@ impl MountNamespaceManager {
             let path_str = info.mount_point.to_str().unwrap_or("");
             let mount_source_str = info.mount_source.as_deref();
 
-            let should_unmount = info.root.starts_with("/adb/modules")
+            let should_unmount = (strict && strict_system_overlay(path_str, &info.fs_type))
+                || info.root.starts_with("/adb/modules")
                 || path_str.starts_with("/data/adb/modules")
                 || (mount_source_str.is_some()
                     && root_sources.contains(&mount_source_str.unwrap()))
@@ -200,11 +219,30 @@ impl MountNamespaceManager {
                 unsafe {
                     if libc::umount2(path_cstr.as_ptr(), libc::MNT_DETACH) == -1 {
                         error!("Failed to unmount {}: {}", path, Error::last_os_error());
+                        if strict { bail!("Strict namespace could not detach {}", path); }
                     }
                 }
             }
         }
         Ok(())
+    }
+}
+
+fn strict_system_overlay(path: &str, fs_type: &str) -> bool {
+    matches!(fs_type, "overlay" | "overlayfs") && ["/system", "/vendor", "/product", "/system_ext", "/odm"].iter()
+        .any(|root| path == *root || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/')))
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::strict_system_overlay;
+    #[test]
+    fn cleans_overlay_filesystems_not_normal_resource_overlay_apks() {
+        assert!(strict_system_overlay("/system/lib64", "overlay"));
+        assert!(strict_system_overlay("/vendor/lib64", "overlayfs"));
+        for (p, fs) in [("/systematic", "overlay"), ("/data", "overlay"), ("/product/overlay/RRO.apk", "ext4"), ("/vendor/lib64", "ext4")] {
+            assert!(!strict_system_overlay(p, fs));
+        }
     }
 }
 

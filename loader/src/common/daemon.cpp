@@ -60,6 +60,19 @@ uint32_t GetProcessFlags(uid_t uid) {
     return socket_utils::read_u32(fd);
 }
 
+uint32_t GetIsolationPolicy(uid_t uid, const char* process) {
+    if (process == nullptr || uid < 10000) return 0;
+    UniqueFd fd = Connect(1);
+    if (fd == -1) return 0;
+    // A legacy daemon must not stall a zygote fork waiting for a new opcode.
+    timeval timeout{0, 300000};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    socket_utils::write_u8(fd, (uint8_t) SocketAction::GetIsolationPolicy);
+    socket_utils::write_u32(fd, uid);
+    socket_utils::write_string(fd, process);
+    return socket_utils::read_u32(fd);
+}
+
 void CacheMountNamespace(pid_t pid) {
     UniqueFd fd = Connect(1);
     if (fd == -1) {

@@ -95,9 +95,10 @@ enum class SocketAction {
     // not used by the loader, so their slots are skipped here.
     ReadFnModules = 12,
     GetFnModuleDir = 13,
+    GetIsolationPolicy = 14,
 };
 
-enum class MountNamespace { Clean, Root };
+enum class MountNamespace { Clean, Root, StrictClean };
 
 void Init(const char* path);
 
@@ -114,6 +115,7 @@ std::vector<FnModule> ReadFnModules();
 int GetFnModuleDir(const std::string &id);
 
 uint32_t GetProcessFlags(uid_t uid);
+uint32_t GetIsolationPolicy(uid_t uid, const char* process);
 
 void CacheMountNamespace(pid_t pid);
 

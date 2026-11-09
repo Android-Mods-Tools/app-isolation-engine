@@ -403,6 +403,9 @@ void ZygiskContext::run_modules_post() {
 }
 
 void ZygiskContext::app_specialize_pre() {
+    // This runs before any application/library initializer. No target methods
+    // are intercepted and no verdict or syscall results are rewritten.
+    info_flags |= zygiskd::GetIsolationPolicy(args.app->uid, process);
     uid_t uid = args.app->uid;
     bool is_isolated_aid = uid >= AID_ISOLATED_START && uid <= AID_ISOLATED_END;
     if (is_isolated_aid && args.app->app_data_dir) {
@@ -435,7 +438,14 @@ void ZygiskContext::app_specialize_pre() {
     }
 
     flags |= APP_SPECIALIZE;
-    if (!skip_zygiskd) run_modules_pre();
+    if (info_flags & PROCESS_STRICT_ISOLATION) {
+        flags |= DO_REVERT_UNMOUNT;
+        info_flags &= ~MOUNT_MODE_GLOBAL;
+        info_flags |= MOUNT_MODE_SETNS;
+        LOGI("[%s] strict isolation: no classic or FN modules loaded", process);
+    } else if (!skip_zygiskd) {
+        run_modules_pre();
+    }
 }
 
 void ZygiskContext::app_specialize_post() {
