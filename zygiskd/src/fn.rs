@@ -476,8 +476,9 @@ pub fn install_fn_node(work_dir: &str, zip_bytes: &[u8]) -> Result<FnNode> {
         if entry.is_dir() {
             continue;
         }
-        if !is_allowed_zip_entry(entry.name()) {
-            bail!("disallowed zip entry: `{}`", entry.name());
+        let name = entry.name().context("invalid zip entry name")?;
+        if !is_allowed_zip_entry(name.as_ref()) {
+            bail!("disallowed zip entry: `{name}`");
         }
     }
 
@@ -492,7 +493,10 @@ pub fn install_fn_node(work_dir: &str, zip_bytes: &[u8]) -> Result<FnNode> {
         if entry.is_dir() {
             continue;
         }
-        let name = entry.name().to_string();
+        let name = entry
+            .name()
+            .context("invalid zip entry name")?
+            .into_owned();
         let dest = node_dir.join(&name);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).context("failed to create node subdirectory")?;

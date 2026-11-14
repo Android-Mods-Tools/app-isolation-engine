@@ -17,7 +17,7 @@ num_enum = "0.7"
 passfd = "0.1"
 procfs = "0.18"
 proc-maps = "0.4"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 rustix = { git = "https://github.com/JingMatrix/rustix", branch = "main", features = [ "fs", "net", "pipe", "thread" ] }
 
