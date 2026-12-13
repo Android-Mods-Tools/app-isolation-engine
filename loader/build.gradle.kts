@@ -5,10 +5,10 @@ plugins {
     alias(libs.plugins.agp.lib)
 }
 
-val verCode: Int by rootProject.extra
-val verName: String by rootProject.extra
-val commitHash: String by rootProject.extra
-val workDirectory: String by rootProject.extra
+val verCode = rootProject.extra["verCode"] as Int
+val verName = rootProject.extra["verName"] as String
+val commitHash = rootProject.extra["commitHash"] as String
+val workDirectory = rootProject.extra["workDirectory"] as String
 
 fun Project.findInPath(executable: String, property: String): String? {
     val pathEnv = System.getenv("PATH")
@@ -17,7 +17,7 @@ fun Project.findInPath(executable: String, property: String): String? {
             .toFile()
     }.firstOrNull { path ->
         path.exists()
-    }?.absolutePath ?: properties.getOrDefault(property, null) as? String?
+    }?.absolutePath ?: findProperty(property) as? String
 }
 
 val ccachePath by lazy {
@@ -43,10 +43,10 @@ val releaseFlags = arrayOf(
 
 android {
     buildFeatures {
-        androidResources = false
         buildConfig = false
         prefab = true
     }
+    androidResources.enable = false
 
     externalNativeBuild.cmake {
         path("src/CMakeLists.txt")

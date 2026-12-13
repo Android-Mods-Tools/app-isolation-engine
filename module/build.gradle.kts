@@ -20,17 +20,17 @@ plugins {
     alias(libs.plugins.agp.lib)
 }
 
-val moduleId: String by rootProject.extra
-val moduleName: String by rootProject.extra
-val verCode: Int by rootProject.extra
-val verName: String by rootProject.extra
-val minAPatchVersion: Int by rootProject.extra
-val minKsuVersion: Int by rootProject.extra
-val minKsudVersion: Int by rootProject.extra
-val maxKsuVersion: Int by rootProject.extra
-val minMagiskVersion: Int by rootProject.extra
-val workDirectory: String by rootProject.extra
-val commitHash: String by rootProject.extra
+val moduleId = rootProject.extra["moduleId"] as String
+val moduleName = rootProject.extra["moduleName"] as String
+val verCode = rootProject.extra["verCode"] as Int
+val verName = rootProject.extra["verName"] as String
+val minAPatchVersion = rootProject.extra["minAPatchVersion"] as Int
+val minKsuVersion = rootProject.extra["minKsuVersion"] as Int
+val minKsudVersion = rootProject.extra["minKsudVersion"] as Int
+val maxKsuVersion = rootProject.extra["maxKsuVersion"] as Int
+val minMagiskVersion = rootProject.extra["minMagiskVersion"] as Int
+val workDirectory = rootProject.extra["workDirectory"] as String
+val commitHash = rootProject.extra["commitHash"] as String
 
 /** pnpm binary name on the current platform (pnpm.cmd on Windows). */
 fun pnpmCommand(): String =
@@ -42,7 +42,7 @@ fun pnpmCommand(): String =
 // production build into zygiskd/webui/dist/, which is what ships as the
 // module's `webroot/`. Building the module zip therefore requires pnpm
 // (Node.js >= 20).
-val webuiInstall = task<Exec>("webuiInstall") {
+val webuiInstall = tasks.register<Exec>("webuiInstall") {
     group = "webui"
     workingDir = file("$rootDir/zygiskd/webui")
     commandLine(pnpmCommand(), "install", "--frozen-lockfile")
@@ -50,7 +50,7 @@ val webuiInstall = task<Exec>("webuiInstall") {
     onlyIf { !file("$rootDir/zygiskd/webui/node_modules").exists() }
 }
 
-val webuiBuild = task<Exec>("webuiBuild") {
+val webuiBuild = tasks.register<Exec>("webuiBuild") {
     group = "webui"
     dependsOn(webuiInstall)
     workingDir = file("$rootDir/zygiskd/webui")
@@ -84,7 +84,7 @@ androidComponents.onVariants { variant ->
     val moduleDir = layout.buildDirectory.dir("outputs/module/$variantLowered")
     val zipFileName = "$moduleName-$verName-$verCode-$commitHash-$buildTypeLowered.zip".replace(' ', '-')
 
-    val prepareModuleFilesTask = task<Sync>("prepareModuleFiles$variantCapped") {
+    val prepareModuleFilesTask = tasks.register<Sync>("prepareModuleFiles$variantCapped") {
         group = "module"
         dependsOn(
             ":loader:assemble$variantCapped",
@@ -169,7 +169,7 @@ androidComponents.onVariants { variant ->
         }
     }
 
-    val zipTask = task<Zip>("zip$variantCapped") {
+    val zipTask = tasks.register<Zip>("zip$variantCapped") {
         group = "module"
         dependsOn(prepareModuleFilesTask)
         archiveFileName.set(zipFileName)
@@ -177,13 +177,13 @@ androidComponents.onVariants { variant ->
         from(moduleDir)
     }
 
-    val pushTask = task<Exec>("push$variantCapped") {
+    val pushTask = tasks.register<Exec>("push$variantCapped") {
         group = "module"
         dependsOn(zipTask)
-        commandLine("adb", "push", zipTask.outputs.files.singleFile.path, "/data/local/tmp")
+        commandLine("adb", "push", zipTask.get().outputs.files.singleFile.path, "/data/local/tmp")
     }
 
-    val installAPatchTask = task("installAPatch$variantCapped") {
+    val installAPatchTask = tasks.register("installAPatch$variantCapped") {
         group = "module"
         dependsOn(pushTask)
         doLast {
@@ -199,7 +199,7 @@ androidComponents.onVariants { variant ->
         }
     }
 
-    val installKsuTask = task("installKsu$variantCapped") {
+    val installKsuTask = tasks.register("installKsu$variantCapped") {
         group = "module"
         dependsOn(pushTask)
         doLast {
@@ -215,25 +215,25 @@ androidComponents.onVariants { variant ->
         }
     }
 
-    val installMagiskTask = task<Exec>("installMagisk$variantCapped") {
+    val installMagiskTask = tasks.register<Exec>("installMagisk$variantCapped") {
         group = "module"
         dependsOn(pushTask)
         commandLine("adb", "shell", "su", "-M", "-c", "magisk --install-module /data/local/tmp/$zipFileName")
     }
 
-    task<Exec>("installAPatchAndReboot$variantCapped") {
+    tasks.register<Exec>("installAPatchAndReboot$variantCapped") {
         group = "module"
         dependsOn(installAPatchTask)
         commandLine("adb", "reboot")
     }
 
-    task<Exec>("installKsuAndReboot$variantCapped") {
+    tasks.register<Exec>("installKsuAndReboot$variantCapped") {
         group = "module"
         dependsOn(installKsuTask)
         commandLine("adb", "reboot")
     }
 
-    task<Exec>("installMagiskAndReboot$variantCapped") {
+    tasks.register<Exec>("installMagiskAndReboot$variantCapped") {
         group = "module"
         dependsOn(installMagiskTask)
         commandLine("adb", "reboot")

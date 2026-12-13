@@ -2,14 +2,14 @@ plugins {
     alias(libs.plugins.agp.lib)
 }
 
-val minAPatchVersion: Int by rootProject.extra
-val minKsuVersion: Int by rootProject.extra
-val maxKsuVersion: Int by rootProject.extra
-val minMagiskVersion: Int by rootProject.extra
-val verCode: Int by rootProject.extra
-val verName: String by rootProject.extra
-val commitHash: String by rootProject.extra
-val androidMinSdkVersion: Int by rootProject.extra
+val minAPatchVersion = rootProject.extra["minAPatchVersion"] as Int
+val minKsuVersion = rootProject.extra["minKsuVersion"] as Int
+val maxKsuVersion = rootProject.extra["maxKsuVersion"] as Int
+val minMagiskVersion = rootProject.extra["minMagiskVersion"] as Int
+val verCode = rootProject.extra["verCode"] as Int
+val verName = rootProject.extra["verName"] as String
+val commitHash = rootProject.extra["commitHash"] as String
+val androidMinSdkVersion = rootProject.extra["androidMinSdkVersion"] as Int
 
 android {
     buildFeatures {
