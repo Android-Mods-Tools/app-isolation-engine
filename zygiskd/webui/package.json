@@ -28,7 +28,7 @@
 	},
 	"devDependencies": {
 		"@axe-core/playwright": "^4.14.0",
-		"@biomejs/biome": "2.6.9",
+		"@biomejs/biome": "2.6.10",
 		"@iconify-json/material-symbols": "^1.2.102",
 		"@playwright/test": "^1.65.1",
 		"@svgr/core": "^8.1.0",
