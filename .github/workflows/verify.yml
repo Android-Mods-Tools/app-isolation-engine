@@ -9,7 +9,7 @@ jobs:
     name: Zygote JNI hooks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check Nubia JNI signatures and generated hooks
         run: python3 loader/src/injector/test_jni_hooks.py
 
@@ -17,7 +17,7 @@ jobs:
     name: Zig core tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
       - uses: mlugg/setup-zig@v2
@@ -31,7 +31,7 @@ jobs:
     name: WebUI checks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
       - uses: pnpm/action-setup@v6
@@ -72,7 +72,7 @@ jobs:
     name: Android release package
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
           # build.gradle.kts derives verCode from `git rev-list HEAD --count`,
