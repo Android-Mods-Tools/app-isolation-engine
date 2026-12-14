@@ -7,13 +7,14 @@
 //! modules and providing them with a clean environment.
 
 use anyhow::{Result, bail};
-use log::{debug, error, trace};
-use procfs::process::{MountInfo, Process};
+use log::trace;
+use procfs::process::Process;
 use rustix::thread as rustix_thread;
 use std::ffi::CString;
 use std::fs;
 use std::io::Error;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use crate::root_impl;
@@ -108,12 +109,16 @@ impl MountNamespaceManager {
             0 => {
                 // --- Child Process ---
                 drop(pipe_reader); // Close the side of the pipe we don't use.
-                switch_mount_namespace(pid).unwrap();
+                if switch_mount_namespace(pid).is_err() {
+                    unsafe { libc::_exit(1) };
+                }
 
                 if namespace_type != MountNamespace::Root {
                     // Create a new, private mount namespace for ourselves.
                     unsafe {
-                        rustix_thread::unshare_unsafe(rustix_thread::UnshareFlags::NEWNS).unwrap();
+                        if rustix_thread::unshare_unsafe(rustix_thread::UnshareFlags::NEWNS).is_err() {
+                            libc::_exit(1);
+                        }
                     }
                     // Unmount all root and module mounts.
                     if namespace_type == MountNamespace::StrictClean {
@@ -130,7 +135,9 @@ impl MountNamespaceManager {
 
                 // Signal to the parent that setup is complete.
                 let sig: [u8; 1] = [0];
-                rustix::io::write(pipe_writer, &sig).unwrap();
+                if !matches!(rustix::io::write(pipe_writer, &sig), Ok(1)) {
+                    unsafe { libc::_exit(1) };
+                }
 
                 // Wait indefinitely. The parent will kill us after it has the FD.
                 loop {
@@ -143,21 +150,26 @@ impl MountNamespaceManager {
 
                 // Wait for the signal from the child.
                 let mut buf: [u8; 1] = [0];
-                if rustix::io::read(pipe_reader, &mut buf)? != 1 {
-                    unsafe { libc::waitpid(child_pid, std::ptr::null_mut(), 0); }
-                    bail!("Namespace helper failed before publishing a namespace");
-                }
-                trace!("Child {} finished setting up mount namespace.", child_pid);
+                let signal = rustix::io::retry_on_intr(|| rustix::io::read(&pipe_reader, &mut buf));
+                drop(pipe_reader);
+                let ns_file = match signal {
+                    Ok(1) => {
+                        trace!("Child {} finished setting up mount namespace.", child_pid);
+                        let ns_path = format!("/proc/{}/ns/mnt", child_pid);
+                        fs::File::open(&ns_path)
+                    }
+                    Ok(_) => Err(Error::other("Namespace helper failed before publishing a namespace")),
+                    Err(e) => Err(e.into()),
+                };
 
-                let ns_path = format!("/proc/{}/ns/mnt", child_pid);
-                let ns_file = fs::File::open(&ns_path)?;
-
-                // We have the FD, we can now terminate the child process.
+                // Reap the helper even when the pipe read or namespace open failed.
                 unsafe {
                     libc::kill(child_pid, libc::SIGKILL);
-                    libc::waitpid(child_pid, std::ptr::null_mut(), 0);
+                    while libc::waitpid(child_pid, std::ptr::null_mut(), 0) == -1
+                        && Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {}
                 }
 
+                let ns_file = ns_file?;
                 let raw_fd = ns_file.as_raw_fd();
                 ns_fd_cell
                     .set(ns_file.into())
@@ -172,8 +184,21 @@ impl MountNamespaceManager {
 
     /// Unmounts filesystems related to root solutions from the current mount namespace.
     fn clean_mount_namespace(strict: bool) -> Result<()> {
+        // Keep the loop source for verification after /data/adb/modules is detached.
+        let mut ksu_source = None;
+        let scan = || Self::unmount_targets(strict, &mut ksu_source);
+        crate::isolation::clean_mounts(strict, scan, |path| {
+            let path = CString::new(path.as_os_str().as_encoded_bytes())?;
+            if unsafe { libc::umount2(path.as_ptr(), libc::MNT_DETACH) } == -1 {
+                return Err(Error::last_os_error());
+            }
+            Ok(())
+        })
+    }
+
+    fn unmount_targets(strict: bool, ksu_source: &mut Option<String>) -> Result<Vec<(i32, PathBuf)>> {
         let mount_infos = Process::myself()?.mountinfo()?;
-        let mut unmount_targets: Vec<MountInfo> = Vec::new();
+        let mut unmount_targets = Vec::new();
 
         // The overlay source names used by the various root solutions: Magisk
         // mounts with source "magisk", KernelSU with "KSU", and APatch (being
@@ -193,56 +218,33 @@ impl MountNamespaceManager {
                 None
             };
 
-        for info in mount_infos {
-            let path_str = info.mount_point.to_str().unwrap_or("");
+        if ksu_module_source.is_some() {
+            *ksu_source = ksu_module_source;
+        }
+
+        // procfs calls the mount parent ID `pid`. Include non-target ancestors.
+        let entries: Vec<_> = mount_infos.iter().map(|m| {
+            (m.mnt_id, m.pid, m.mount_point.to_str().unwrap_or(""))
+        }).collect();
+        for index in crate::isolation::sort_unmount_indices(&entries) {
+            let info = &mount_infos.0[index];
+            let path_str = entries[index].2;
             let mount_source_str = info.mount_source.as_deref();
 
-            let should_unmount = (strict && strict_system_overlay(path_str, &info.fs_type))
+            let should_unmount = (strict
+                && crate::isolation::is_strict_unmount_target(path_str, &info.root, &info.fs_type))
                 || info.root.starts_with("/adb/modules")
                 || path_str.starts_with("/data/adb/modules")
                 || (mount_source_str.is_some()
                     && root_sources.contains(&mount_source_str.unwrap()))
-                || (ksu_module_source.is_some() && info.mount_source == ksu_module_source);
+                || (ksu_source.is_some() && info.mount_source == *ksu_source);
 
-            if should_unmount {
-                unmount_targets.push(info);
+            if should_unmount && (!strict || path_str != "/data") {
+                unmount_targets.push((info.mnt_id, info.mount_point.clone()));
             }
         }
 
-        // Unmount in reverse order of mnt_id to handle nested mounts correctly.
-        unmount_targets.sort_by_key(|a| std::cmp::Reverse(a.mnt_id));
-
-        for target in unmount_targets {
-            let path = target.mount_point.to_str().unwrap_or("");
-            debug!("Unmounting {} (mnt_id: {})", path, target.mnt_id);
-            if let Ok(path_cstr) = CString::new(path.to_string()) {
-                unsafe {
-                    if libc::umount2(path_cstr.as_ptr(), libc::MNT_DETACH) == -1 {
-                        error!("Failed to unmount {}: {}", path, Error::last_os_error());
-                        if strict { bail!("Strict namespace could not detach {}", path); }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-fn strict_system_overlay(path: &str, fs_type: &str) -> bool {
-    matches!(fs_type, "overlay" | "overlayfs") && ["/system", "/vendor", "/product", "/system_ext", "/odm"].iter()
-        .any(|root| path == *root || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/')))
-}
-
-#[cfg(test)]
-mod isolation_tests {
-    use super::strict_system_overlay;
-    #[test]
-    fn cleans_overlay_filesystems_not_normal_resource_overlay_apks() {
-        assert!(strict_system_overlay("/system/lib64", "overlay"));
-        assert!(strict_system_overlay("/vendor/lib64", "overlayfs"));
-        for (p, fs) in [("/systematic", "overlay"), ("/data", "overlay"), ("/product/overlay/RRO.apk", "ext4"), ("/vendor/lib64", "ext4")] {
-            assert!(!strict_system_overlay(p, fs));
-        }
+        Ok(unmount_targets)
     }
 }
 

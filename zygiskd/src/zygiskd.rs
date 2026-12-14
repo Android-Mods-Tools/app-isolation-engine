@@ -20,7 +20,6 @@ use passfd::FdPassingExt;
 use rustix::io::{FdFlags, fcntl_setfd};
 use std::fs;
 use std::io::{Error, ErrorKind};
-use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::fd::{AsFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
@@ -102,7 +101,7 @@ pub fn main(tmp_path: Option<&str>) -> Result<()> {
     let listener = create_daemon_socket()?;
 
     info!("Daemon listening on {}", DAEMON_SOCKET_PATH.get().unwrap());
-    write_isolation_status(false);
+    crate::isolation::write_status(TMP_PATH.get().unwrap(), false);
 
     // Main event loop: accept and handle incoming connections.
     for stream in listener.incoming() {
@@ -134,7 +133,7 @@ fn handle_connection(mut stream: UnixStream, context: Arc<AppContext>) -> Result
                 .mount_manager
                 .save_mount_namespace(pid, MountNamespace::Root)?;
             match context.mount_manager.save_mount_namespace(pid, MountNamespace::StrictClean) {
-                Ok(_) => write_isolation_status(true),
+                Ok(_) => crate::isolation::write_status(TMP_PATH.get().unwrap(), true),
                 Err(error) => warn!("Strict isolation namespace unavailable: {error}"),
             }
         }
@@ -187,7 +186,7 @@ fn handle_threaded_action(
 ) -> Result<()> {
     match action {
         DaemonSocketAction::GetProcessFlags => handle_get_process_flags(&mut stream),
-        DaemonSocketAction::GetIsolationPolicy => handle_get_isolation_policy(&mut stream, context),
+        DaemonSocketAction::GetIsolationPolicy => crate::isolation::handle_get_policy(&mut stream, context.mount_manager.get_namespace_fd(MountNamespace::StrictClean).is_some()),
         DaemonSocketAction::UpdateMountNamespace => {
             handle_update_mount_namespace(&mut stream, context)
         }
@@ -1523,31 +1522,6 @@ fn handle_get_process_flags(stream: &mut UnixStream) -> Result<()> {
 
     trace!("Flags for UID {}: {:?}", uid, flags);
     stream.write_u32(flags.bits())?;
-    Ok(())
-}
-
-fn write_isolation_status(ready: bool) {
-    let Some(workdir) = TMP_PATH.get() else { return; };
-    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
-    let text = format!("api=1\npid={}\nboot={}\nstrict_namespace={}\nversion={}\n", std::process::id(), boot.trim(), u8::from(ready), ZKSU_VERSION);
-    let path = Path::new(workdir).join("isolation.status");
-    if let Err(error) = fs::write(&path, text) {
-        warn!("Could not record isolation status: {error}");
-    }
-}
-
-fn handle_get_isolation_policy(stream: &mut UnixStream, context: &AppContext) -> Result<()> {
-    let uid = stream.read_u32()?;
-    let length = stream.read_usize()?;
-    if length > 401 { bail!("Process name too long"); }
-    let mut bytes = vec![0u8; length];
-    stream.read_exact(&mut bytes)?;
-    let process = std::str::from_utf8(&bytes)?;
-    let selected = crate::isolation::selected(uid, process)
-        && context.mount_manager.get_namespace_fd(MountNamespace::StrictClean).is_some();
-    let flags = if selected { ProcessFlags::PROCESS_STRICT_ISOLATION.bits() } else { 0 };
-    stream.write_u32(flags)?;
-    if selected { info!("strict isolation selected uid={uid} process={process}"); }
     Ok(())
 }
 
