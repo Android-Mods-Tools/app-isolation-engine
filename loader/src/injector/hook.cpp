@@ -228,11 +228,15 @@ static bool read_file_descriptor_info(const void *object, int &fd, const char *&
 
 static void new_reopen_or_detach(const void *object, void *fail_fn) {
     if (old_reopen_or_detach == nullptr) return;
+    if (g_ctx == nullptr || (g_ctx->info_flags & PROCESS_STRICT_ISOLATION) == 0) {
+        old_reopen_or_detach(object, fail_fn);
+        return;
+    }
 
     int fd = -1;
     const char *path = nullptr;
     bool is_sock = false;
-    if (!read_file_descriptor_info(object, fd, path, is_sock)) {
+    if (!read_file_descriptor_info(object, fd, path, is_sock) || path[0] == '\0' || path[0] != '/') {
         old_reopen_or_detach(object, fail_fn);
         return;
     }

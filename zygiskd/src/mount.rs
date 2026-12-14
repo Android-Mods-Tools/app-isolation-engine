@@ -12,10 +12,11 @@ use procfs::process::Process;
 use rustix::thread as rustix_thread;
 use std::ffi::CString;
 use std::fs;
-use std::io::Error;
+use std::io::{Error, ErrorKind};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use crate::root_impl;
 
@@ -103,11 +104,20 @@ impl MountNamespaceManager {
         }
 
         // Create a pipe for synchronization between parent and child.
-        let (pipe_reader, pipe_writer) = rustix::pipe::pipe()?;
+        let (pipe_reader, pipe_writer) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
+        let parent_pid = unsafe { libc::getpid() };
 
         match unsafe { libc::fork() } {
             0 => {
                 // --- Child Process ---
+                unsafe {
+                    // シグナル設定前に親が終了した場合も検出する。
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0
+                        || libc::getppid() != parent_pid
+                    {
+                        libc::_exit(1);
+                    }
+                }
                 drop(pipe_reader); // Close the side of the pipe we don't use.
                 if switch_mount_namespace(pid).is_err() {
                     unsafe { libc::_exit(1) };
@@ -148,25 +158,16 @@ impl MountNamespaceManager {
                 // --- Parent Process ---
                 drop(pipe_writer);
 
-                // Wait for the signal from the child.
-                let mut buf: [u8; 1] = [0];
-                let signal = rustix::io::retry_on_intr(|| rustix::io::read(&pipe_reader, &mut buf));
-                drop(pipe_reader);
-                let ns_file = match signal {
-                    Ok(1) => {
-                        trace!("Child {} finished setting up mount namespace.", child_pid);
-                        let ns_path = format!("/proc/{}/ns/mnt", child_pid);
-                        fs::File::open(&ns_path)
-                    }
-                    Ok(_) => Err(Error::other("Namespace helper failed before publishing a namespace")),
-                    Err(e) => Err(e.into()),
-                };
+                let ns_file = Self::wait_for_namespace(pipe_reader).and_then(|()| {
+                    trace!("Child {} finished setting up mount namespace.", child_pid);
+                    fs::File::open(format!("/proc/{}/ns/mnt", child_pid))
+                });
 
                 // Reap the helper even when the pipe read or namespace open failed.
                 unsafe {
                     libc::kill(child_pid, libc::SIGKILL);
                     while libc::waitpid(child_pid, std::ptr::null_mut(), 0) == -1
-                        && Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {}
+                        && Error::last_os_error().kind() == ErrorKind::Interrupted {}
                 }
 
                 let ns_file = ns_file?;
@@ -180,6 +181,37 @@ impl MountNamespaceManager {
             }
             _ => bail!(Error::last_os_error()),
         }
+    }
+
+    fn wait_for_namespace(pipe_reader: OwnedFd) -> std::io::Result<()> {
+        let mut poll_fd = libc::pollfd {
+            fd: pipe_reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // シグナルで中断されても待ち時間の合計を5秒以内に収める。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let timeout_ms = remaining.as_nanos().div_ceil(1_000_000) as libc::c_int;
+            let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
+            if ready == 0 || timeout_ms == 0 {
+                return Err(Error::new(ErrorKind::TimedOut, "Namespace helper timed out"));
+            }
+            if ready > 0 {
+                break;
+            }
+            let error = Error::last_os_error();
+            if error.kind() != ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        if poll_fd.revents & libc::POLLIN == 0
+            || rustix::io::retry_on_intr(|| rustix::io::read(&pipe_reader, &mut [0u8; 1]))? != 1
+        {
+            return Err(Error::other("Namespace helper failed before publishing a namespace"));
+        }
+        Ok(())
     }
 
     /// Unmounts filesystems related to root solutions from the current mount namespace.
@@ -233,8 +265,7 @@ impl MountNamespaceManager {
 
             let should_unmount = (strict
                 && crate::isolation::is_strict_unmount_target(path_str, &info.root, &info.fs_type))
-                || info.root.starts_with("/adb/modules")
-                || path_str.starts_with("/data/adb/modules")
+                || crate::isolation::is_module_mount(path_str, &info.root)
                 || (mount_source_str.is_some()
                     && root_sources.contains(&mount_source_str.unwrap()))
                 || (ksu_source.is_some() && info.mount_source == *ksu_source);

@@ -405,7 +405,6 @@ void ZygiskContext::run_modules_post() {
 void ZygiskContext::app_specialize_pre() {
     // This runs before any application/library initializer. No target methods
     // are intercepted and no verdict or syscall results are rewritten.
-    info_flags |= zygiskd::GetIsolationPolicy(args.app->uid, process);
     uid_t uid = args.app->uid;
     bool is_isolated_aid = uid >= AID_ISOLATED_START && uid <= AID_ISOLATED_END;
     if (is_isolated_aid && args.app->app_data_dir) {
@@ -430,7 +429,12 @@ void ZygiskContext::app_specialize_pre() {
         }
     }
 
-    if (!skip_zygiskd && info_flags == 0) info_flags = zygiskd::GetProcessFlags(uid);
+    if (!skip_zygiskd) {
+        info_flags = zygiskd::GetProcessFlags(uid);
+        if (!(info_flags & (PROCESS_GRANTED_ROOT | PROCESS_IS_MANAGER))) {
+            info_flags |= zygiskd::GetIsolationPolicy(args.app->uid, process);
+        }
+    }
 
     if ((info_flags & UNMOUNT_MASK) == UNMOUNT_MASK) {
         LOGI("[%s] is on the denylist", process);
@@ -605,7 +609,8 @@ void ZygiskContext::nativeForkAndSpecialize_post() {
 // -----------------------------------------------------------------
 
 bool ZygiskContext::update_mount_namespace(zygiskd::MountNamespace namespace_type) {
-    const char *type_str = (namespace_type == zygiskd::MountNamespace::Clean ? "Clean" : "Root");
+    const char *type_str = namespace_type == zygiskd::MountNamespace::StrictClean ? "StrictClean"
+                         : namespace_type == zygiskd::MountNamespace::Clean ? "Clean" : "Root";
     LOGV("updating mount namespace to type %s", type_str);
 
     int ns_fd = zygiskd::UpdateMountNamespace(namespace_type);

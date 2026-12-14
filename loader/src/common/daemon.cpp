@@ -61,7 +61,9 @@ uint32_t GetProcessFlags(uid_t uid) {
 }
 
 uint32_t GetIsolationPolicy(uid_t uid, const char* process) {
-    if (process == nullptr || uid < 10000) return 0;
+    if (process == nullptr) return 0;
+    const uint32_t app_id = uid % 100000;
+    if (!((app_id >= 10000 && app_id <= 19999) || (app_id >= 90000 && app_id <= 99999))) return 0;
     const size_t len = strnlen(process, 402);
     if (len == 0 || len > 401) return 0;
     UniqueFd fd = Connect(1);
@@ -80,6 +82,7 @@ void CacheMountNamespace(pid_t pid) {
     UniqueFd fd = Connect(1);
     if (fd == -1) {
         PLOGE("CacheMountNamespace");
+        return;
     }
     socket_utils::write_u8(fd, (uint8_t) SocketAction::CacheMountNamespace);
     socket_utils::write_u32(fd, (uint32_t) pid);

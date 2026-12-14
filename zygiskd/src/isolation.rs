@@ -11,6 +11,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use crate::constants::{ProcessFlags, ZKSU_VERSION};
 use crate::utils::UnixStreamExt;
@@ -185,6 +186,8 @@ pub fn selected(uid: u32, process: &str) -> bool {
 }
 
 pub fn handle_get_policy(stream: &mut UnixStream, strict_ready: bool) -> Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let uid = stream.read_u32()?;
     let length = stream.read_usize()?;
     let mut bytes = [0u8; 401];
@@ -228,6 +231,11 @@ pub fn write_status(workdir: &str, ready: bool) {
         let _ = fs::remove_file(tmp);
         warn!("Could not record isolation status: {error}");
     }
+}
+
+pub fn is_module_mount(mount_point: &str, root: &str) -> bool {
+    Path::new(root).starts_with("/adb/modules")
+        || Path::new(mount_point).starts_with("/data/adb/modules")
 }
 
 pub fn is_strict_unmount_target(mount_point: &str, root: &str, fs_type: &str) -> bool {
@@ -361,6 +369,18 @@ mod tests {
         }
         for (uid, process) in [(10992, "com.ymaghsoft.dktools.deb"), (199001, "com.ymaghsoft.dktools.deb:marinsec_probe"), (99001, "com.ymaghsoft.dktools"), (10991, "com.ymaghsoft.dktools.deb.extra"), (0, "com.ymaghsoft.dktools.deb"), (99001, "com.ymaghsoft.dktools.deb:"), (99001, "com.ymaghsoft.dktools.deb:../bad")] {
             assert!(!matches(&rules, uid, process), "{uid} {process}");
+        }
+    }
+
+    #[test]
+    fn rejects_system_uids_for_secondary_users() {
+        for user in [10, 150] {
+            let system_uid = user * 100000 + 1000;
+            let app_uid = user * 100000 + 10991;
+            assert!(parse(&format!("{HEADER}\n{system_uid} com.example.app\n")).is_none());
+            let rules = parse(&format!("{HEADER}\n{app_uid} com.example.app\n")).unwrap();
+            assert!(matches(&rules, app_uid, "com.example.app"));
+            assert!(!matches(&rules, system_uid, "com.example.app"));
         }
     }
 
@@ -509,6 +529,19 @@ mod tests {
     }
 
     #[test]
+    fn module_mounts_require_path_component_boundaries() {
+        use crate::constants::{PATH_APATCH_UPDATE_FLAG, PATH_MODULES_UPDATE_DIR};
+
+        assert!(is_module_mount("/", "/adb/modules"));
+        assert!(is_module_mount("/", "/adb/modules/example"));
+        assert!(!is_module_mount("/", "/adb/modules_update"));
+        assert!(is_module_mount("/data/adb/modules", "/"));
+        assert!(is_module_mount("/data/adb/modules/example", "/"));
+        assert!(!is_module_mount(PATH_MODULES_UPDATE_DIR, "/"));
+        assert!(!is_module_mount(PATH_APATCH_UPDATE_FLAG, "/"));
+    }
+
+    #[test]
     fn checks_only_strict_mount_roots_and_overlay_filesystems() {
         for base in ["/system", "/system_ext", "/vendor", "/product", "/odm"] {
             assert!(is_strict_unmount_target(base, "/", "overlay"));
@@ -633,6 +666,8 @@ mod tests {
         client.write_u32(10991).unwrap();
         client.write_string(&"a".repeat(401)).unwrap();
         handle_get_policy(&mut server, false).unwrap();
+        assert_eq!(server.read_timeout().unwrap(), Some(Duration::from_secs(2)));
+        assert_eq!(server.write_timeout().unwrap(), Some(Duration::from_secs(2)));
         assert_eq!(client.read_u32().unwrap(), 0);
         client.write_u32(10991).unwrap();
         client.write_usize(402).unwrap();
