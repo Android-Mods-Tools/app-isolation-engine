@@ -15,6 +15,7 @@
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -53,6 +54,25 @@ public:
 private:
     int value_;
 };
+
+inline bool is_onyx_active() {
+    const char *path = "/data/adb/modules/onyxzygisk";
+    UniqueFd dir(retry_interrupted(
+        [&] { return open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW); }));
+    if (dir.get() < 0) return errno != ENOENT;
+    bool inactive = false;
+    for (auto flag : {"disable", "remove"}) {
+        struct stat meta {};
+        if (retry_interrupted(
+                [&] { return fstatat(dir.get(), flag, &meta, AT_SYMLINK_NOFOLLOW); }) == 0) {
+            if (!S_ISREG(meta.st_mode)) return true;
+            inactive = true;
+        } else if (errno != ENOENT) {
+            return true;
+        }
+    }
+    return !inactive;
+}
 
 struct Rule {
     uint32_t uid;
@@ -383,6 +403,54 @@ inline Targets collect_unmount_targets(const std::vector<MountEntry> &entries, b
             targets.emplace_back(entry.mnt_id, entry.mount_point);
     }
     return targets;
+}
+
+// 状態ファイルと引数で同じ絶対パスを扱い、別表記による /data の指定も拒否する。
+inline bool valid_umount_path(std::string_view path) {
+    if (!path.starts_with('/') || path.ends_with('/') || path == "/data" ||
+        path.find_first_of("\r\n\0", 0, 3) != path.npos)
+        return false;
+    while (!path.empty()) {
+        path.remove_prefix(1);
+        auto part = path.substr(0, path.find('/'));
+        if (part.empty() || part == "." || part == "..") return false;
+        path.remove_prefix(part.size());
+    }
+    return true;
+}
+
+inline std::vector<std::string> collect_strict_mount_paths(const std::vector<MountEntry> &entries) {
+    std::optional<std::string> loop;
+    std::unordered_set<std::string> seen;
+    std::vector<std::string> paths;
+    // 同じパスに複数のマウントが重なる場合は最も深いものの位置を残す。
+    for (auto &[id, path] : collect_unmount_targets(entries, true, loop)) {
+        if (valid_umount_path(path) && seen.insert(path).second)
+            paths.push_back(std::move(path));
+    }
+    return paths;
+}
+
+inline bool parse_ksud_feature_enabled(std::string_view output) {
+    while (!output.empty()) {
+        auto line = output.substr(0, output.find('\n'));
+        output.remove_prefix(line.size() + (line.size() < output.size()));
+        if (line.ends_with('\r')) line.remove_suffix(1);
+        if (line == "Value: 1" || line == "Status: enabled") return true;
+    }
+    return false;
+}
+
+inline bool is_ksud_already_exists_error(std::string_view stderr_output) {
+    if (stderr_output.find("File exists") != stderr_output.npos) return true;
+    constexpr std::string_view code = "os error 17";
+    for (;;) {
+        auto pos = stderr_output.find(code);
+        if (pos == stderr_output.npos) return false;
+        stderr_output.remove_prefix(pos + code.size());
+        if (stderr_output.empty() || stderr_output.front() < '0' || stderr_output.front() > '9')
+            return true;
+    }
 }
 
 // scan の nullopt は読取失敗、空配列は対象なし。detach は成功時に 0、失敗時に errno を返す。

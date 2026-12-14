@@ -234,6 +234,40 @@ void test_order() {
     assert(sort_unmount_indices({}).empty());
 }
 
+void test_strict_mount_paths() {
+    // S26U の親子関係。マウント ID は子の方が小さく、同一パスにも重なる。
+    auto entries = parse_mountinfo(
+        "1 1 0:1 / / rw - ext4 root ro\n"
+        "39673 1 0:2 / /vendor/lib64 rw - overlay overlay rw\n"
+        "23801 39673 0:3 / /vendor/lib64/soundfx rw - overlayfs overlay rw\n"
+        "481 23801 0:4 /adb/hybrid-mount /vendor/lib64/soundfx rw - tmpfs none rw\n"
+        "60 39673 0:5 / /system rw - overlay overlay rw\n"
+        "12 1 0:6 / /system/lib64 rw - overlay overlay rw\n"
+        "13 1 0:7 /adb/modules /data rw - tmpfs KSU rw\n"
+        "14 1 0:8 / /vendor/lib64/bad\\012added=/x rw - overlay overlay rw\n");
+    assert((collect_strict_mount_paths(entries) ==
+            std::vector<std::string>{"/vendor/lib64/soundfx", "/system", "/vendor/lib64",
+                                     "/system/lib64"}));
+    assert(collect_strict_mount_paths({}).empty());
+    for (auto path : {""s, "relative"s, "/data"s, "/data/"s, "//data"s, "/./data"s, "/x/../data"s,
+                      "/vendor/a\rb"s, "/vendor/a\nb"s, "/data\0x"s})
+        assert(collect_strict_mount_paths({{1, 0, "/", path, "tmpfs", "KSU"}}).empty());
+    assert(valid_umount_path("/data/adb/modules/a b"));
+}
+
+void test_ksud_output() {
+    assert(parse_ksud_feature_enabled("kernel_umount\nValue: 1\n"));
+    assert(parse_ksud_feature_enabled("Status: enabled"));
+    assert(parse_ksud_feature_enabled("Status: enabled\r\nother\r\n"));
+    for (auto output : {"", "Value: 0\nStatus: disabled\n", "Value: 10", "Value: 1 extra",
+                        "Old Value: 1\n", "Status: enabled=false", "Status: Enabled"})
+        assert(!parse_ksud_feature_enabled(output));
+    assert(is_ksud_already_exists_error("Error: File exists\n"));
+    assert(is_ksud_already_exists_error("Failed (os error 17)"));
+    for (auto output : {"", "os error 1", "os error 170", "Permission denied", "file exists"})
+        assert(!is_ksud_already_exists_error(output));
+}
+
 void test_cleanup() {
     Targets target{{481, "/vendor/lib64/soundfx"}};
     int scans = 0, attempts = 0;
@@ -293,6 +327,8 @@ int main() {
     test_mountinfo();
     test_targets();
     test_order();
+    test_strict_mount_paths();
+    test_ksud_output();
     test_cleanup();
-    puts("全 7 項目のテストに合格しました。");
+    puts("全 9 項目のテストに合格しました。");
 }

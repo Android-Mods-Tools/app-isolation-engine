@@ -187,25 +187,6 @@ private:
     JNIEnv *env_ = nullptr;
 };
 
-bool is_onyx_active() {
-    const char *path = "/data/adb/modules/onyxzygisk";
-    UniqueFd dir(retry_interrupted(
-        [&] { return open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW); }));
-    if (dir.get() < 0) return errno != ENOENT;
-    bool inactive = false;
-    for (auto flag : {"disable", "remove"}) {
-        struct stat meta {};
-        if (retry_interrupted(
-                [&] { return fstatat(dir.get(), flag, &meta, AT_SYMLINK_NOFOLLOW); }) == 0) {
-            if (!S_ISREG(meta.st_mode)) return true;
-            inactive = true;
-        } else if (errno != ENOENT) {
-            return true;
-        }
-    }
-    return !inactive;
-}
-
 bool write_status_atomic(bool ready) {
     UniqueFd dir(retry_interrupted(
         [] { return open(kStatusDir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); }));
