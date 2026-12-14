@@ -1,8 +1,10 @@
-#include "isolation_core.hpp"
+#include "zn_sync.hpp"
 
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/file.h>
+#include <sys/mount.h>
 #include <sys/wait.h>
 
 #include <chrono>
@@ -12,7 +14,6 @@
 
 namespace {
 using namespace isolation;
-using Paths = std::vector<std::string>;
 using Clock = std::chrono::steady_clock;
 
 [[gnu::used, gnu::retain]] static constexpr char kBuildMarker[] =
@@ -40,13 +41,55 @@ std::optional<std::string> read_text(int fd, size_t limit) {
     return text;
 }
 
-std::optional<Paths> scan_paths() {
-    UniqueFd file(open("/proc/1/mountinfo", O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+std::optional<std::vector<MountEntry>> scan_mounts(const char *path) {
+    UniqueFd file(retry_interrupted([&] { return open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC); }));
     auto text = read_text(file.get(), SIZE_MAX);
     if (!text) return std::nullopt;
     auto entries = parse_mountinfo(*text);
     if (entries.empty()) return std::nullopt;
-    return collect_strict_mount_paths(entries);
+    return entries;
+}
+
+std::optional<Paths> scan_paths() {
+    auto entries = scan_mounts("/proc/1/mountinfo");
+    if (!entries) return std::nullopt;
+    return collect_strict_mount_paths(*entries);
+}
+
+bool prepare_namespace(pid_t peer_pid) {
+    UniqueFd peer(open_namespace(peer_pid));
+    if (peer.get() < 0 || retry_interrupted([&] { return setns(peer.get(), CLONE_NEWNS); }) != 0)
+        return false;
+    peer.reset();
+    if (retry_interrupted([] { return unshare(CLONE_NEWNS); }) != 0) return false;
+    // 再帰的に伝播を遮断できるまでは、どのマウントにも触れない。
+    if (retry_interrupted(
+            [] { return mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr); }) != 0)
+        return false;
+
+    std::optional<std::string> loop;
+    return clean_mounts(
+        true,
+        [&]() -> std::optional<Targets> {
+            auto entries = scan_mounts("/proc/self/mountinfo");
+            if (!entries) return std::nullopt;
+            return collect_unmount_targets(*entries, true, loop);
+        },
+        [](const std::string &path) {
+            return retry_interrupted([&] { return umount2(path.c_str(), MNT_DETACH); }) == 0
+                       ? 0
+                       : errno;
+        });
+}
+
+int hold_namespace(const HoldArgs &args) {
+    UniqueFd writer(args.ready_fd);
+    if (!valid_ready_pipe(writer.get()) || is_onyx_active() || !prepare_namespace(args.peer_pid))
+        return 1;
+    const uint8_t ready = 0;
+    if (retry_interrupted([&] { return write(writer.get(), &ready, 1); }) != 1) return 1;
+    writer.reset();
+    for (;;) pause();
 }
 
 std::optional<std::string> boot_id() {
@@ -130,58 +173,29 @@ CommandResult run_ksud(std::initializer_list<const char *> args) {
     return {};
 }
 
-struct Status {
-    std::string boot;
-    size_t total = 0;
-    size_t already = 0;
-    size_t failed = 0;
-    Paths added;
-
-    std::string encode() const {
-        std::string text = "api=1\nboot=" + boot +
-                           "\nversion=" ZN_MODULE_VERSION "\ncommit=" ZN_MODULE_COMMIT
-                           "\ntotal_targets=" +
-                           std::to_string(total) + "\nadded_count=" + std::to_string(added.size()) +
-                           "\nalready_count=" + std::to_string(already) +
-                           "\nfailed_count=" + std::to_string(failed) + "\n";
-        for (const auto &path : added) text += "added=" + path + "\n";
-        return text;
-    }
-};
-
-// 不完全な記録や別形式の記録から一部だけを取り出して解除しない。
-std::optional<Status> parse_status(std::string_view text) {
-    auto field = [&](std::string_view key) -> std::string_view {
-        auto end = text.find('\n');
-        if (end == text.npos || !text.starts_with(key) || end < key.size()) return {};
-        auto value = text.substr(key.size(), end - key.size());
-        text.remove_prefix(end + 1);
-        return value;
-    };
-    Status status;
-    size_t count;
-    if (field("api=") != "1") return std::nullopt;
-    status.boot = field("boot=");
-    if (status.boot.empty() || field("version=").empty() || field("commit=").empty() ||
-        !decimal(field("total_targets="), status.total) || !decimal(field("added_count="), count) ||
-        !decimal(field("already_count="), status.already) ||
-        !decimal(field("failed_count="), status.failed) || count > status.total ||
-        status.already > status.total - count ||
-        status.failed != status.total - count - status.already)
-        return std::nullopt;
-    std::unordered_set<std::string_view> seen;
-    while (!text.empty()) {
-        auto path = field("added=");
-        if (!valid_umount_path(path) || !seen.insert(path).second) return std::nullopt;
-        status.added.emplace_back(path);
-    }
-    if (status.added.size() != count) return std::nullopt;
-    return status;
-}
-
 bool valid_status(const struct stat &meta) {
     return S_ISREG(meta.st_mode) && meta.st_uid == 0 && (meta.st_mode & 07777) == 0600 &&
            meta.st_size >= 0 && static_cast<uint64_t>(meta.st_size) <= kStatusLimit;
+}
+
+// 未作成は空の記録、読取失敗や形式不正は nullopt とし、壊れた記録を上書きしない。
+std::optional<Status> read_status(int dir) {
+    struct stat before {};
+    struct stat meta {};
+    if (retry_interrupted([&] { return fstatat(dir, kStatus, &before, AT_SYMLINK_NOFOLLOW); }) !=
+        0) {
+        if (errno == ENOENT) return Status{};
+        return std::nullopt;
+    }
+    if (!valid_status(before)) return std::nullopt;
+    UniqueFd file(retry_interrupted(
+        [&] { return openat(dir, kStatus, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK); }));
+    if (file.get() < 0 || retry_interrupted([&] { return fstat(file.get(), &meta); }) != 0 ||
+        !valid_status(meta) || meta.st_dev != before.st_dev || meta.st_ino != before.st_ino)
+        return std::nullopt;
+    auto text = read_text(file.get(), kStatusLimit);
+    if (!text || text->size() != static_cast<size_t>(meta.st_size)) return std::nullopt;
+    return parse_status(*text);
 }
 
 bool write_status(int dir, std::string_view text) {
@@ -215,28 +229,21 @@ int apply_paths(int dir, const std::string &boot) {
     Status status;
     status.boot = boot;
     status.total = paths->size();
+    std::unordered_set<std::string> owned;
     if (dir >= 0) {
-        struct stat meta {};
-        if (fstatat(dir, kStatus, &meta, AT_SYMLINK_NOFOLLOW) == 0) {
-            if (!valid_status(meta)) return error("既存の状態ファイルが不正です");
-        } else if (errno != ENOENT) {
-            return error("状態ファイルを確認できません");
-        }
+        auto previous = read_status(dir);
+        if (!previous) return error("既存の状態ファイルが不正です");
+        owned = previous->owned_on(boot);
         // 全件が新規登録でも clear が読める上限を超えないことを事前に確認する。
         size_t maximum = status.encode().size() + 3 * std::to_string(status.total).size();
         for (const auto &path : *paths) maximum += path.size() + sizeof("added=");
         if (maximum > kStatusLimit) return error("状態ファイルの上限を超えます");
     }
 
-    // 再実行時も今回成功したパスだけが解除対象。既存登録の所有者は推測しない。
+    // 同一ブートで自分が登録した既存パスだけを引き続き clear の対象にする。
     for (const auto &path : *paths) {
         auto result = run_ksud({"kernel", "umount", "add", "-f", "2", path.c_str()});
-        if (result.code == 0)
-            status.added.push_back(path);
-        else if (result.code > 0 && is_ksud_already_exists_error(result.output))
-            ++status.already;
-        else
-            ++status.failed;
+        status.record_add(path, result.code, result.output, owned);
     }
     if (dir >= 0 && !write_status(dir, status.encode())) return error("状態を保存できません");
     if (status.failed) return error("一部の登録に失敗しました");
@@ -244,16 +251,9 @@ int apply_paths(int dir, const std::string &boot) {
 }
 
 int clear_paths(int dir, const std::string &boot) {
-    UniqueFd file(openat(dir, kStatus, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
-    if (file.get() < 0) return errno == ENOENT ? 0 : error("状態ファイルを開けません");
-    struct stat meta {};
-    if (fstat(file.get(), &meta) != 0 || !valid_status(meta))
-        return error("状態ファイルが不正です");
-    auto text = read_text(file.get(), kStatusLimit);
-    if (!text || text->size() != static_cast<size_t>(meta.st_size))
-        return error("状態ファイルを読み取れません");
-    auto status = parse_status(*text);
-    if (!status) return error("状態ファイルの形式が不正です");
+    auto status = read_status(dir);
+    if (!status) return error("既存の状態ファイルが不正です");
+    if (status->boot.empty()) return 0;
 
     bool failed = false;
     if (status->boot == boot && !status->added.empty()) {
@@ -268,6 +268,16 @@ int clear_paths(int dir, const std::string &boot) {
 }  // 無名名前空間
 
 int main(int argc, char **argv) {
+    if (argc >= 2 && std::string_view(argv[1]) == "hold-ns") {
+        auto args = parse_hold_args(argc, argv);
+        if (!args || getuid() != 0 || geteuid() != 0) return 1;
+        try {
+            return hold_namespace(*args);
+        } catch (...) {
+            // 異常終了時は通知せず、パイプの EOF を親に伝える。
+            return 1;
+        }
+    }
     std::string_view command = argc == 2 ? argv[1] : "";
     if (command == "list") {
         auto paths = scan_paths();
@@ -277,7 +287,7 @@ int main(int argc, char **argv) {
         return fflush(stdout) == 0 ? 0 : 1;
     }
     if (command != "apply" && command != "clear")
-        return error("使い方: zn-umount-sync list|apply|clear");
+        return error("使い方: zn-umount-sync list|apply|clear|hold-ns <peer_pid> <ready_fd>");
     if (getuid() != 0 || geteuid() != 0) return error("root 権限が必要です");
     if (is_onyx_active()) return 0;
     if (signal(SIGCHLD, SIG_DFL) == SIG_ERR) return error("子プロセスを監視できません");

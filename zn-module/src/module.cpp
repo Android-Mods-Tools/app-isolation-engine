@@ -5,7 +5,6 @@
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
-#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -30,7 +29,24 @@ constexpr size_t kHeaderSize = 1 + sizeof(uint32_t) + sizeof(uint16_t);
 std::mutex g_mutex;
 PolicyCache g_policy_cache;
 int g_strict_ns_fd = -1;
-int g_recorded_strict = -1;
+enum class StrictState { Inactive, Waiting, Cached, Failed };
+StrictState g_strict_state = StrictState::Inactive;
+std::optional<StrictState> g_recorded_state;
+
+constexpr char kHelper[] = "/data/adb/modules/app_isolation_zn/bin/zn-umount-sync";
+
+bool valid_helper() {
+    struct stat meta {};
+    for (auto dir :
+         {"/data/adb/modules/app_isolation_zn", "/data/adb/modules/app_isolation_zn/bin"}) {
+        if (retry_interrupted([&] { return lstat(dir, &meta); }) != 0 || !S_ISDIR(meta.st_mode) ||
+            meta.st_uid != 0 || (meta.st_mode & 0022))
+            return false;
+    }
+    return retry_interrupted([&] { return lstat(kHelper, &meta); }) == 0 && S_ISREG(meta.st_mode) &&
+           meta.st_uid == 0 && !(meta.st_mode & 0022) && (meta.st_mode & 0111) &&
+           retry_interrupted([] { return access(kHelper, X_OK); }) == 0;
+}
 
 // 短い読み書きや割り込みのたびに制限時間が延びないよう接続全体で期限を共有する。
 bool wait_ready(int fd, short events, Deadline deadline) {
@@ -154,6 +170,7 @@ public:
 
     void preAppSpecialize(zygisk::AppSpecializeArgs *args) override {
         api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+        if (api_->getFlags() & zygisk::PROCESS_GRANTED_ROOT) return;
         if (!args || args->uid < 0) return;
         uint32_t uid = args->uid;
         if (!app_uid(uid) && !isolated_uid(uid)) return;
@@ -187,7 +204,7 @@ private:
     JNIEnv *env_ = nullptr;
 };
 
-bool write_status_atomic(bool ready) {
+bool write_status_atomic(StrictState state) {
     UniqueFd dir(retry_interrupted(
         [] { return open(kStatusDir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); }));
     struct stat meta {};
@@ -211,9 +228,12 @@ bool write_status_atomic(bool ready) {
     boot[36] = '\0';
     const auto pid = getpid();
     char content[512];
+    bool cached = state == StrictState::Cached;
+    bool ready = cached || state == StrictState::Waiting;
     int size = snprintf(content, sizeof(content),
-                        "api=1\npid=%d\nboot=%s\nstrict_namespace=%d\nversion=%s\ncommit=%s\n", pid,
-                        boot, ready, ZN_MODULE_VERSION, ZN_MODULE_COMMIT);
+                        "api=1\npid=%d\nboot=%s\ncompanion_ready=1\nstrict_namespace=%d\n"
+                        "strict_cached=%d\nversion=%s\ncommit=%s\n",
+                        pid, boot, ready, cached, ZN_MODULE_VERSION, ZN_MODULE_COMMIT);
     if (size <= 0 || static_cast<size_t>(size) >= sizeof(content)) return false;
 
     char temp[80];
@@ -236,77 +256,39 @@ bool write_status_atomic(bool ready) {
     return false;
 }
 
-void write_status_once(bool ready) {
-    if (g_recorded_strict != static_cast<int>(ready) && write_status_atomic(ready))
-        g_recorded_strict = ready;
-}
-
-std::optional<Targets> scan_mounts(std::optional<std::string> &loop) {
-    UniqueFd file(
-        retry_interrupted([] { return open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC); }));
-    if (file.get() < 0) return std::nullopt;
-    std::string text;
-    char buffer[16384];
-    for (;;) {
-        auto size = retry_interrupted([&] { return read(file.get(), buffer, sizeof(buffer)); });
-        if (size < 0) return std::nullopt;
-        if (size == 0) break;
-        text.append(buffer, size);
-    }
-    if (!text.ends_with('\n')) return std::nullopt;
-    auto entries = parse_mountinfo(text);
-    if (entries.empty()) return std::nullopt;
-    return collect_unmount_targets(entries, true, loop);
-}
-
-int open_namespace(pid_t pid) {
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/%d/ns/mnt", pid);
-    return retry_interrupted([&] { return open(path, O_RDONLY | O_CLOEXEC); });
-}
-
-bool prepare_namespace(pid_t peer_pid) {
-    UniqueFd peer(open_namespace(peer_pid));
-    if (peer.get() < 0 || retry_interrupted([&] { return setns(peer.get(), CLONE_NEWNS); }) != 0)
-        return false;
-    peer.reset();
-    if (retry_interrupted([] { return unshare(CLONE_NEWNS); }) != 0) return false;
-    // 再帰的に伝播を遮断できるまでは、どのマウントにも触れない。
-    if (retry_interrupted(
-            [] { return mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr); }) != 0)
-        return false;
-
-    std::optional<std::string> loop;
-    return clean_mounts(
-        true, [&] { return scan_mounts(loop); },
-        [](const std::string &path) {
-            return retry_interrupted([&] { return umount2(path.c_str(), MNT_DETACH); }) == 0
-                       ? 0
-                       : errno;
-        });
+void write_status_once(StrictState state) {
+    g_strict_state = state;
+    if (g_recorded_state != state && write_status_atomic(state)) g_recorded_state = state;
 }
 
 bool ensure_strict_ns(pid_t peer_pid, Deadline deadline) {
-    if (g_strict_ns_fd >= 0) return true;
+    if (!valid_helper() || Clock::now() >= deadline) return false;
     int pfd[2];
     if (retry_interrupted([&] { return pipe2(pfd, O_CLOEXEC); }) != 0) return false;
     UniqueFd reader(pfd[0]), writer(pfd[1]);
+    if (writer.get() <= STDERR_FILENO) {
+        int fd = retry_interrupted([&] { return fcntl(writer.get(), F_DUPFD_CLOEXEC, 3); });
+        if (fd < 0) return false;
+        writer.reset(fd);
+    }
+    const int reader_fd = reader.get(), writer_fd = writer.get();
     const pid_t parent = getpid();
+    char pid_text[32], fd_text[32], command[] = "hold-ns";
+    snprintf(pid_text, sizeof(pid_text), "%d", peer_pid);
+    snprintf(fd_text, sizeof(fd_text), "%d", writer_fd);
+    char *argv[] = {const_cast<char *>(kHelper), command, pid_text, fd_text, nullptr};
+    char *envp[] = {nullptr};
+
     pid_t child = fork();
     if (child < 0) return false;
     if (child == 0) {
-        reader.reset();
-        try {
-            if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != parent ||
-                !prepare_namespace(peer_pid))
-                _exit(1);
-            uint8_t ready = 0;
-            if (retry_interrupted([&] { return write(writer.get(), &ready, 1); }) != 1) _exit(1);
-            writer.reset();
-            for (;;) pause();
-        } catch (...) {
+        // 他スレッドがロックを保持している可能性がある。execve まで C++ の処理を行わない。
+        close(reader_fd);
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0UL, 0UL, 0UL) != 0 || getppid() != parent ||
+            fcntl(writer_fd, F_SETFD, 0) != 0)
             _exit(1);
-        }
+        execve(kHelper, argv, envp);
+        _exit(127);
     }
 
     writer.reset();
@@ -316,8 +298,13 @@ bool ensure_strict_ns(pid_t peer_pid, Deadline deadline) {
         retry_interrupted([&] { return read(reader.get(), &ready, 1); }) == 1 && ready == 0)
         candidate.reset(open_namespace(child));
     reader.reset();
-    retry_interrupted([&] { return kill(child, SIGKILL); });
-    if (retry_interrupted([&] { return waitpid(child, nullptr, 0); }) != child) return false;
+    // execve 失敗などで既に自動回収された PID にはシグナルを送らない。
+    if (candidate.get() < 0 &&
+        retry_interrupted([&] { return waitpid(child, nullptr, WNOHANG); }) != 0)
+        return false;
+    if (retry_interrupted([&] { return kill(child, SIGKILL); }) != 0 && errno != ESRCH)
+        return false;
+    if (!reap_child(child)) return false;
     g_strict_ns_fd = candidate.release();
     return g_strict_ns_fd >= 0;
 }
@@ -345,17 +332,26 @@ int handle_request(int client, Deadline deadline) {
     if (is_onyx_active()) {
         // 待機から復帰したときは古いマウント一覧を再利用しない。
         if (g_strict_ns_fd >= 0) close(std::exchange(g_strict_ns_fd, -1));
-        write_status_once(false);
+        write_status_once(StrictState::Inactive);
         return -1;
     }
-    bool creating = g_strict_ns_fd < 0;
-    bool ready = ensure_strict_ns(cred.pid, deadline);
-    if (creating && ready && is_onyx_active()) {
-        close(std::exchange(g_strict_ns_fd, -1));
-        ready = false;
+    // 初回は待機可能と通知する。作成失敗は対象外の要求で上書きしない。
+    if (g_strict_state == StrictState::Inactive)
+        g_strict_state = valid_helper() ? StrictState::Waiting : StrictState::Failed;
+    write_status_once(g_strict_state);
+    if (!g_policy_cache.selected(uid, {name, length})) return -1;
+    if (g_strict_ns_fd < 0) {
+        if (!ensure_strict_ns(cred.pid, deadline)) {
+            write_status_once(StrictState::Failed);
+            return -1;
+        }
+        if (is_onyx_active()) {
+            close(std::exchange(g_strict_ns_fd, -1));
+            write_status_once(StrictState::Inactive);
+            return -1;
+        }
+        write_status_once(StrictState::Cached);
     }
-    write_status_once(ready);
-    if (!ready || !g_policy_cache.selected(uid, {name, length})) return -1;
     // 送信待ちの間はロックを保持せず、複製した記述子だけを呼出側に渡す。
     return retry_interrupted([] { return fcntl(g_strict_ns_fd, F_DUPFD_CLOEXEC, 0); });
 }

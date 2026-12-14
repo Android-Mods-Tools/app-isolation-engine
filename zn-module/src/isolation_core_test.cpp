@@ -1,4 +1,6 @@
-#include "isolation_core.hpp"
+#include "zn_sync.hpp"
+
+#include <signal.h>
 
 #include <cassert>
 #include <cstdio>
@@ -268,6 +270,85 @@ void test_ksud_output() {
         assert(!is_ksud_already_exists_error(output));
 }
 
+void test_hold_args() {
+    const char *argv[] = {"zn-umount-sync", "hold-ns", "1234", "3", "extra", nullptr};
+    auto args = parse_hold_args(4, argv);
+    assert(args && args->peer_pid == 1234 && args->ready_fd == 3);
+    for (int argc : {0, 1, 2, 3, 5}) assert(!parse_hold_args(argc, argv));
+    argv[1] = "apply";
+    assert(!parse_hold_args(4, argv));
+    argv[1] = "hold-ns";
+    for (auto value : {"", "-1", "+1", "0", " 42", "42 ", "42x", "0x41", "2147483648",
+                       "99999999999999999999999"}) {
+        argv[2] = value;
+        assert(!parse_hold_args(4, argv));
+        argv[2] = "1234";
+        argv[3] = value;
+        assert(!parse_hold_args(4, argv));
+        argv[3] = "3";
+    }
+    for (auto fd : {"1", "2"}) {
+        argv[3] = fd;
+        assert(!parse_hold_args(4, argv));
+    }
+    int fds[2];
+    assert(pipe(fds) == 0);
+    UniqueFd reader(fds[0]), writer(fds[1]), other(open("/dev/null", O_WRONLY));
+    assert(valid_ready_pipe(writer.get()));
+    assert(!valid_ready_pipe(reader.get()) && !valid_ready_pipe(-1));
+    assert(other.get() >= 0 && !valid_ready_pipe(other.get()));
+}
+
+void test_reap_child() {
+    struct sigaction saved {};
+    struct sigaction action {};
+    assert(sigaction(SIGCHLD, nullptr, &saved) == 0);
+    assert(sigemptyset(&action.sa_mask) == 0);
+    for (int mode = 0; mode < 3; ++mode) {
+        action.sa_handler = mode == 1 ? SIG_IGN : SIG_DFL;
+        action.sa_flags = mode == 2 ? SA_NOCLDWAIT : 0;
+        assert(sigaction(SIGCHLD, &action, nullptr) == 0);
+        pid_t child = fork();
+        if (child == 0) _exit(0);
+        assert(child > 0 && reap_child(child));
+        // 自動回収の実装差によらず ECHILD を通す。
+        assert(reap_child(child) && errno == ECHILD);
+    }
+    assert(sigaction(SIGCHLD, &saved, nullptr) == 0);
+}
+
+void test_apply_ownership() {
+    Status first{"boot-a", 3, 1, 0, {"/system/a", "/vendor/b"}};
+    auto previous = parse_status(first.encode());
+    assert(previous && previous->added == first.added);
+    for (auto boot : {"boot-a"s, "boot-b"s}) {
+        auto owned = previous->owned_on(boot);
+        Status current{boot, 6, 0, 0, {}};
+        current.record_add("/system/a", 1, "File exists", owned);
+        current.record_add("/vendor/b", 1, "os error 17", owned);
+        current.record_add("/system/ab", 1, "File exists", owned);
+        current.record_add("/new", 0, "", owned);
+        current.record_add("/failed", 1, "Permission denied", owned);
+        current.record_add("/timeout", -1, "File exists", owned);
+        auto saved = parse_status(current.encode());
+        assert(saved && saved->failed == 2);
+        if (boot == first.boot) {
+            assert(saved->already == 1);
+            assert((saved->added == Paths{"/system/a", "/vendor/b", "/new"}));
+        } else {
+            assert(saved->already == 3 && saved->added == Paths{"/new"});
+        }
+    }
+    assert(Status{}.owned_on("boot-a").empty());
+    auto text = first.encode();
+    assert(!parse_status(text.substr(0, text.size() - 1)));
+    assert(!parse_status(text + "added=/extra\n"));
+    first.added[1] = first.added[0];
+    assert(!parse_status(first.encode()));
+    first.added[1] = "/data";
+    assert(!parse_status(first.encode()));
+}
+
 void test_cleanup() {
     Targets target{{481, "/vendor/lib64/soundfx"}};
     int scans = 0, attempts = 0;
@@ -329,6 +410,9 @@ int main() {
     test_order();
     test_strict_mount_paths();
     test_ksud_output();
+    test_hold_args();
+    test_reap_child();
+    test_apply_ownership();
     test_cleanup();
-    puts("全 9 項目のテストに合格しました。");
+    puts("全 12 項目のテストに合格しました。");
 }

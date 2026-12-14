@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <cerrno>
 #include <charconv>
 #include <cstdint>
+#include <cstdio>
 #include <numeric>
 #include <optional>
 #include <string>
@@ -35,6 +37,18 @@ inline auto retry_interrupted(Fn call) {
     auto result = call();
     while (result == -1 && errno == EINTR) result = call();
     return result;
+}
+
+// SIG_IGN / SA_NOCLDWAIT では、子は waitpid を待たずに回収される。
+inline bool reap_child(pid_t child) {
+    pid_t result = retry_interrupted([&] { return waitpid(child, nullptr, 0); });
+    return result == child || (result == -1 && errno == ECHILD);
+}
+
+inline int open_namespace(pid_t pid) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/ns/mnt", pid);
+    return retry_interrupted([&] { return open(path, O_RDONLY | O_CLOEXEC); });
 }
 
 class UniqueFd {
