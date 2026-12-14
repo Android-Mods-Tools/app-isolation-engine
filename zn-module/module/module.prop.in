@@ -1,0 +1,6 @@
+id=app_isolation_zn
+name=App Isolation Tools (Zygisk Next)
+version=@VERSION@
+versionCode=@VERSION_CODE@
+author=ryuya-dev
+description=Applies explicit per-app StrictClean mount namespace isolation under Zygisk Next using /data/adb/app-isolation-tools/policy.v1.
