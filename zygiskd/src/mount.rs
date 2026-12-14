@@ -195,7 +195,7 @@ impl MountNamespaceManager {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let timeout_ms = remaining.as_nanos().div_ceil(1_000_000) as libc::c_int;
             let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
-            if ready == 0 || timeout_ms == 0 {
+            if ready == 0 {
                 return Err(Error::new(ErrorKind::TimedOut, "Namespace helper timed out"));
             }
             if ready > 0 {

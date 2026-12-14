@@ -212,14 +212,13 @@ static bool read_file_descriptor_info(const void *object, int &fd, const char *&
     const auto *bytes = info.path_storage;
     if ((bytes[0] & 1u) == 0) {
         const size_t length = bytes[0] >> 1;
-        if (length >= sizeof(info.path_storage)) return false;
+        if (length > sizeof(info.path_storage) - 2 || bytes[1 + length] != '\0') return false;
         path = reinterpret_cast<const char *>(bytes + 1);
     } else {
-#if defined(__LP64__)
-        constexpr size_t data_offset = 16;
-#else
-        constexpr size_t data_offset = 8;
-#endif
+        size_t str_size;
+        std::memcpy(&str_size, bytes + sizeof(size_t), sizeof(str_size));
+        if (str_size == 0 || str_size > 4096) return false;
+        constexpr size_t data_offset = 2 * sizeof(size_t);
         std::memcpy(&path, bytes + data_offset, sizeof(path));
         if (path == nullptr) return false;
     }

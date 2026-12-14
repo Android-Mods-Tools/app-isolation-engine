@@ -5,6 +5,7 @@
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 
 #include <chrono>
@@ -43,7 +44,8 @@ std::optional<std::string> read_text(int fd, size_t limit) {
 
 std::optional<std::vector<MountEntry>> scan_mounts(const char *path) {
     UniqueFd file(retry_interrupted([&] { return open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC); }));
-    auto text = read_text(file.get(), SIZE_MAX);
+    if (file.get() < 0) return std::nullopt;
+    auto text = read_text(file.get(), 4 * 1024 * 1024);
     if (!text) return std::nullopt;
     auto entries = parse_mountinfo(*text);
     if (entries.empty()) return std::nullopt;
@@ -119,16 +121,28 @@ CommandResult run_ksud(std::initializer_list<const char *> args) {
     char *env[] = {nullptr};
 
     int ends[2];
-    if (pipe(ends) != 0) return {};
+    if (pipe2(ends, O_CLOEXEC) != 0) return {};
     UniqueFd reader(ends[0]), writer(ends[1]);
+    // 複製元と複製先が同じだと dup2 は FD_CLOEXEC を解除しない。
+    if (writer.get() <= STDERR_FILENO) {
+        int fd = retry_interrupted([&] { return fcntl(writer.get(), F_DUPFD_CLOEXEC, 3); });
+        if (fd < 0) return {};
+        writer.reset(fd);
+    }
     auto deadline = Clock::now() + std::chrono::seconds(5);
+    const pid_t parent_pid = getpid();
     pid_t child = fork();
     if (child < 0) return {};
     if (!child) {
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0UL, 0UL, 0UL) != 0 || getppid() != parent_pid)
+            _exit(127);
         reader.reset();
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull < 0 || dup2(devnull, STDIN_FILENO) < 0) _exit(127);
+        if (devnull != STDIN_FILENO) close(devnull);
         if (dup2(writer.get(), STDOUT_FILENO) < 0 || dup2(writer.get(), STDERR_FILENO) < 0)
             _exit(127);
-        if (writer.get() > STDERR_FILENO) writer.reset();
+        writer.reset();
         execve(kKsud, argv.data(), env);
         _exit(127);
     }
@@ -229,23 +243,20 @@ int apply_paths(int dir, const std::string &boot) {
     Status status;
     status.boot = boot;
     status.total = paths->size();
-    std::unordered_set<std::string> owned;
-    if (dir >= 0) {
-        auto previous = read_status(dir);
-        if (!previous) return error("既存の状態ファイルが不正です");
-        owned = previous->owned_on(boot);
-        // 全件が新規登録でも clear が読める上限を超えないことを事前に確認する。
-        size_t maximum = status.encode().size() + 3 * std::to_string(status.total).size();
-        for (const auto &path : *paths) maximum += path.size() + sizeof("added=");
-        if (maximum > kStatusLimit) return error("状態ファイルの上限を超えます");
-    }
+    auto previous = read_status(dir);
+    if (!previous) return error("既存の状態ファイルが不正です");
+    auto owned = previous->owned_on(boot);
+    // 全件が新規登録でも clear が読める上限を超えないことを事前に確認する。
+    size_t maximum = status.encode().size() + 3 * std::to_string(status.total).size();
+    for (const auto &path : *paths) maximum += path.size() + sizeof("added=");
+    if (maximum > kStatusLimit) return error("状態ファイルの上限を超えます");
 
     // 同一ブートで自分が登録した既存パスだけを引き続き clear の対象にする。
     for (const auto &path : *paths) {
         auto result = run_ksud({"kernel", "umount", "add", "-f", "2", path.c_str()});
         status.record_add(path, result.code, result.output, owned);
     }
-    if (dir >= 0 && !write_status(dir, status.encode())) return error("状態を保存できません");
+    if (!write_status(dir, status.encode())) return error("状態を保存できません");
     if (status.failed) return error("一部の登録に失敗しました");
     return 0;
 }
@@ -295,15 +306,13 @@ int main(int argc, char **argv) {
     // 自動実行と手動実行が同じ記録を同時に更新しないようにする。
     UniqueFd dir(open(kStatusDir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     if (dir.get() < 0) {
-        if (errno != ENOENT) return error("状態ディレクトリを開けません");
-        if (command == "clear") return 0;
-        fprintf(stderr, "状態ディレクトリがないため、今回の登録は clear で解除できません。\n");
-    } else {
-        struct stat meta {};
-        if (fstat(dir.get(), &meta) != 0 || meta.st_uid != 0 || (meta.st_mode & 0022))
-            return error("状態ディレクトリの所有者または権限が不正です");
-        if (flock(dir.get(), LOCK_EX | LOCK_NB) != 0) return error("状態をロックできません");
+        if (errno == ENOENT && command == "clear") return 0;
+        return error("状態ディレクトリを開けません");
     }
+    struct stat meta {};
+    if (fstat(dir.get(), &meta) != 0 || meta.st_uid != 0 || (meta.st_mode & 0022))
+        return error("状態ディレクトリの所有者または権限が不正です");
+    if (flock(dir.get(), LOCK_EX | LOCK_NB) != 0) return error("状態をロックできません");
     auto boot = boot_id();
     if (!boot) return error("起動 ID を取得できません");
     return command == "apply" ? apply_paths(dir.get(), *boot) : clear_paths(dir.get(), *boot);

@@ -7,6 +7,7 @@
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 
 #include <chrono>
@@ -37,6 +38,7 @@ constexpr char kHelper[] = "/data/adb/modules/app_isolation_zn/bin/zn-umount-syn
 
 bool valid_helper() {
     struct stat meta {};
+    struct statvfs fs {};
     for (auto dir :
          {"/data/adb/modules/app_isolation_zn", "/data/adb/modules/app_isolation_zn/bin"}) {
         if (retry_interrupted([&] { return lstat(dir, &meta); }) != 0 || !S_ISDIR(meta.st_mode) ||
@@ -45,7 +47,8 @@ bool valid_helper() {
     }
     return retry_interrupted([&] { return lstat(kHelper, &meta); }) == 0 && S_ISREG(meta.st_mode) &&
            meta.st_uid == 0 && !(meta.st_mode & 0022) && (meta.st_mode & 0111) &&
-           retry_interrupted([] { return access(kHelper, X_OK); }) == 0;
+           retry_interrupted([] { return access(kHelper, X_OK); }) == 0 &&
+           retry_interrupted([&] { return statvfs(kHelper, &fs); }) == 0 && !(fs.f_flag & ST_NOEXEC);
 }
 
 // 短い読み書きや割り込みのたびに制限時間が延びないよう接続全体で期限を共有する。
@@ -189,6 +192,7 @@ public:
         UniqueFd original(
             retry_interrupted([] { return open("/proc/self/ns/mnt", O_RDONLY | O_CLOEXEC); }));
         if (original.get() < 0) return;
+        UniqueFd cwd(retry_interrupted([] { return open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC); }));
         int result = retry_interrupted([&] { return setns(target.get(), CLONE_NEWNS); });
         target.reset();
         if (result != 0) return;
@@ -196,6 +200,11 @@ public:
         if (retry_interrupted([] { return unshare(CLONE_NEWNS); }) != 0 &&
             retry_interrupted([&] { return setns(original.get(), CLONE_NEWNS); }) != 0) {
             __android_log_write(ANDROID_LOG_ERROR, "AppIsolationZn", "元の名前空間への復帰に失敗");
+        }
+        // 切り替えに成功した場合も、元の名前空間に戻した場合も作業ディレクトリを復元する。
+        if (cwd.get() < 0 || retry_interrupted([&] { return fchdir(cwd.get()); }) != 0) {
+            if (retry_interrupted([] { return chdir("/"); }) != 0)
+                __android_log_write(ANDROID_LOG_ERROR, "AppIsolationZn", "作業ディレクトリの復元に失敗");
         }
     }
 
